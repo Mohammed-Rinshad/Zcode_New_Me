@@ -309,6 +309,233 @@ export default function App() {
     }
   }, [scrollY])
 
+  // ───────────────────────────────────────────────────────────────────────────
+  // GUIDED STORYTELLING — gesture-end detection + milestone settling.
+  // Purely additive: does not touch Lenis config, zone tuning, or any
+  // animation. It only refines the resting scroll position after a natural
+  // gesture end, using Lenis's own scrollTo (smooth + interruptible).
+  // Disabled entirely under prefers-reduced-motion.
+  // ───────────────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+    if (reduceMotion.matches) return
+
+    const lenis = lenisRef.current
+    if (!lenis) return
+
+    // ── Milestone registry ──────────────────────────────────────────────────
+    // Computes scroll-Y positions of primary narrative milestones from the
+    // actual DOM + the same progress constants the animations use. Returns a
+    // sorted list of [milestoneY, beatHeightForThisZone] pairs so the skip
+    // threshold can scale with the local storytelling density.
+    const readMilestones = () => {
+      const vh = window.innerHeight
+      const ms = []
+
+      // Hero fully visible — story not yet begun.
+      ms.push({ y: 0, beat: vh })
+
+      // CinematicStory milestones — one hold-center per key beat, derived from
+      // the scene windows and frameAt midpoint math.
+      const story = document.getElementById('about')
+      if (story) {
+        const storyScrollable = Math.max(1, story.offsetHeight - vh)
+        const storyTop = story.offsetTop
+
+        // Hold-center of frame i inside scene s, in scene-local progress.
+        // Mirrors CinematicStory's frameAt(i,k): slot = 1/k, hold runs
+        // [inEnd, outStart], so its midpoint is the most "complete" reading.
+        const frameHoldLocal = (i, k) => {
+          const slot = 1 / k
+          const s = i * slot
+          const e = (i + 1) * slot
+          const f = 0.22 * slot
+          const inEnd = i === 0 ? 0 + f : s // first frame fades in from scene start
+          const outStart = i === k - 1 ? 1 : e // last frame holds to scene end
+          return (inEnd + outStart) / 2
+        }
+
+        STORY_SCENE_WINDOWS.forEach(([a, b], sceneIdx) => {
+          const width = b - a
+          const k = STORY_FRAMES_PER_SCENE[sceneIdx]
+          // Pick the most narratively weighty frame in each scene for V1 (the
+          // first frame establishes the scene; for some scenes the closing
+          // frame carries the key statement). We register the midpoint frame
+          // and the closing frame so a user never lands mid-scene-crossfade.
+          const pickFrames = k === 2 ? [0, 1] : [0, Math.floor(k / 2), k - 1]
+          pickFrames.forEach((i) => {
+            const g = a + frameHoldLocal(i, k) * width
+            ms.push({ y: storyTop + g * storyScrollable, beat: storyScrollable / 15 })
+          })
+        })
+      }
+
+      // MediaConversations milestones — card centers.
+      const media = document.getElementById('media')
+      if (media) {
+        const mediaScrollable = Math.max(1, media.offsetHeight - vh)
+        const mediaTop = media.offsetTop
+        MEDIA_CARD_CENTERS.forEach((p) => {
+          ms.push({ y: mediaTop + p * mediaScrollable, beat: mediaScrollable / 3 })
+        })
+      }
+
+      ms.sort((p, q) => p.y - q.y)
+      return ms
+    }
+
+    let milestones = readMilestones()
+
+    // ── Gesture-end detection + settling ────────────────────────────────────
+    // A debounce on Lenis scroll updates. The threshold is derived from
+    // Lenis's own easing duration, so it tracks the smoothing the user feels.
+    const settleThreshold = Math.max(120, (lenis.options.duration || 1.1) * 150)
+    let settleTimer = null
+    let settling = false
+    let programmatic = false // anchor-link / external scrollTo bypass
+
+    const cancelSettle = () => {
+      if (settling) {
+        settling = false
+        lenis.stop()
+      }
+      if (settleTimer) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+    }
+
+    const scheduleSettle = () => {
+      if (programmatic || reduceMotion.matches) return
+      if (settleTimer) clearTimeout(settleTimer)
+      settleTimer = setTimeout(performSettle, settleThreshold)
+    }
+
+    const performSettle = () => {
+      settleTimer = null
+      if (programmatic || reduceMotion.matches || milestones.length === 0) return
+
+      const y = window.scrollY
+      // Nearest milestone (binary-friendly linear scan is fine for ~15 entries).
+      let nearest = milestones[0]
+      let bestDist = Math.abs(y - nearest.y)
+      for (let i = 1; i < milestones.length; i++) {
+        const d = Math.abs(y - milestones[i].y)
+        if (d < bestDist) {
+          bestDist = d
+          nearest = milestones[i]
+        }
+      }
+
+      // Skip if the user is already within one beat-height of a milestone —
+      // they intentionally stopped close to a complete state. Threshold is
+      // derived from the local storytelling density, not an arbitrary vh.
+      if (bestDist < nearest.beat * 0.5) return
+      // Never settle for a trivial hop (< 1.5vh) — would feel twitchy.
+      if (bestDist < window.innerHeight * 0.015) return
+
+      // Duration scales naturally with travel distance (vh). Close hops are
+      // snappy; longer ones are cinematic. Capped so it never feels slow.
+      const distVh = bestDist / window.innerHeight
+      const duration = Math.min(800, 220 + distVh * 95)
+
+      settling = true
+      programmatic = true // guard: our own scrollTo must not re-trigger this
+      lenis.scrollTo(nearest.y, {
+        duration: duration / 1000,
+        easing: SETTLE_EASING,
+        onComplete: () => {
+          settling = false
+          programmatic = false
+        },
+        onCancel: () => {
+          settling = false
+          // small grace so the cancelling gesture isn't misread as programmatic
+          setTimeout(() => {
+            programmatic = false
+          }, 30)
+        },
+      })
+    }
+
+    // Observe Lenis scroll updates. Each update = user is still interacting,
+    // so cancel any in-flight settle and re-arm the debounce. lenis.on('scroll')
+    // fires for BOTH user-driven and programmatic scrolls; the `programmatic`
+    // flag keeps our own settle from re-triggering itself.
+    const onLenisScroll = () => {
+      if (programmatic) return // our own animation — don't interrupt ourselves
+      cancelSettle()
+      scheduleSettle()
+    }
+    lenis.on('scroll', onLenisScroll)
+
+    // Native scroll listener covers edge cases (keyboard, non-Lenis scrolls).
+    const onNativeScroll = () => {
+      if (programmatic) return
+      cancelSettle()
+      scheduleSettle()
+    }
+    window.addEventListener('scroll', onNativeScroll, { passive: true })
+
+    // Pointer/keyboard activity = active user intent. Cancel any settle so
+    // control returns instantly.
+    const onUserInput = () => {
+      if (programmatic) return
+      cancelSettle()
+    }
+    window.addEventListener('wheel', onUserInput, { passive: true })
+    window.addEventListener('touchstart', onUserInput, { passive: true })
+    window.addEventListener('keydown', onUserInput, { passive: true })
+
+    // Recompute milestones on resize; cancel any in-flight settle first.
+    let resizeTimer = null
+    const onResize = () => {
+      cancelSettle()
+      clearTimeout(resizeTimer)
+      resizeTimer = setTimeout(() => {
+        milestones = readMilestones()
+      }, 150)
+    }
+    window.addEventListener('resize', onResize)
+
+    // Expose a hook for anchor-link clicks to mark programmatic scrolling so
+    // they aren't treated as gesture-ends. The click handler in the Lenis
+    // effect already calls lenis.scrollTo; we wrap lenis.scrollTo here.
+    const origScrollTo = lenis.scrollTo.bind(lenis)
+    lenis.scrollTo = (target, opts) => {
+      programmatic = true
+      cancelSettle()
+      const restore = () => {
+        programmatic = false
+      }
+      const wrapped = {
+        ...(opts || {}),
+        onComplete: () => {
+          opts?.onComplete?.()
+          restore()
+        },
+        onCancel: () => {
+          opts?.onCancel?.()
+          restore()
+        },
+      }
+      return origScrollTo(target, wrapped)
+    }
+
+    return () => {
+      cancelSettle()
+      clearTimeout(resizeTimer)
+      lenis.off('scroll', onLenisScroll)
+      window.removeEventListener('scroll', onNativeScroll)
+      window.removeEventListener('wheel', onUserInput)
+      window.removeEventListener('touchstart', onUserInput)
+      window.removeEventListener('keydown', onUserInput)
+      window.removeEventListener('resize', onResize)
+      // Restore the original scrollTo.
+      lenis.scrollTo = origScrollTo
+    }
+  }, [])
+
   return (
     <div className="grain relative">
       {/* cinematic scroll-progress bar */}
